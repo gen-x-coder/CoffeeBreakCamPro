@@ -92,6 +92,18 @@ The blur is halo-free: only the background is blurred, so your hair doesn't smea
 Prefer a picture? Add up to five images under **Effects > Background** and pick one; it replaces
 everything behind you (and takes precedence over the blur). Right-click an image to remove it.
 
+It can also move: add a **GIF** or a **video** (MP4 works best; also MOV, AVI, WMV, WebM, MKV).
+A fireplace, an aquarium, a beach with waves. When you add it, the app converts it once to at
+most 30 seconds at 960×540 and up to 30 frames per second, which then plays in a loop (a ▶ in
+the corner of the button shows it moves). When you **freeze**, the background freezes with you:
+a frozen you in front of waving palm trees would give the game away.
+
+| | Cost |
+|---|---|
+| Memory | roughly 1.5–2 MB per second of video, so 30 seconds is about 45–60 MB. Only the chosen background is loaded. |
+| CPU | one small JPEG decode per frame (about 2 ms): a few percent of one core. |
+| Disk | about the same as the memory, in `backgrounds\` next to the app. |
+
 ### How the blur finds you
 
 A small person-segmentation model runs on your GPU via DirectML (NVIDIA, AMD or Intel), or on

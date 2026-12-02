@@ -7,6 +7,9 @@ import threading
 import collections
 import statistics
 import bisect
+import zipfile
+import tempfile
+import shutil
 import atexit
 import traceback
 import faulthandler
@@ -38,11 +41,11 @@ from PySide6.QtWidgets import (QApplication, QWidget, QVBoxLayout, QHBoxLayout,
                                QPushButton, QLabel, QComboBox, QSlider, QCheckBox,
                                QTabWidget, QGroupBox, QGridLayout, QMessageBox,
                                QFrame, QMenu, QScrollArea, QWidgetAction, QFileDialog,
-                               QButtonGroup, QDialog, QPlainTextEdit)
+                               QButtonGroup, QDialog, QPlainTextEdit, QProgressDialog)
 from PySide6.QtCore import Qt, QTimer, QEvent, QObject, Signal, QSize
 from PySide6.QtGui import QImage, QPixmap, QPainter, QColor, QFont, QIcon
 
-VERSION = "v1.3.1"
+VERSION = "v1.4.0"
 OUTPUT_FPS = 30
 TICK_TOLERANCE = 0.008                   # timer jitter allowance for frame pacing
 MAX_LOOP_SECONDS = 30.0
@@ -214,16 +217,17 @@ TEXTS = {
         "p_hedge_out": "Come out of the hedge",
         "grp_background": " Background ",
         "bg_none": "None",
-        "bg_add": "Add image…",
-        "bg_tip": "Replaces everything behind you with this image (takes precedence over the blur). Right-click an image to remove it.",
+        "bg_add": "Add image or video…",
+        "bg_tip": "Replaces everything behind you with this image or video (takes precedence over the blur). Videos and GIFs play in a loop (max. 30 seconds) and pause when you freeze. Right-click a background to remove it.",
         "bg_remove": "Remove",
-        "bg_dialog": "Choose a background image",
-        "bg_filter": "Images (*.png *.jpg *.jpeg *.bmp *.webp)",
+        "bg_dialog": "Choose a background image or video",
+        "bg_filter": "Images and videos (*.png *.jpg *.jpeg *.bmp *.webp *.gif *.mp4 *.mov *.m4v *.avi *.wmv *.webm *.mkv)",
+        "bg_preparing": "Preparing the moving background…",
         "bg_replace_title": "Replace which background?",
         "bg_replace_text": "All 5 places are in use. Choose the image to replace:",
         "bg_cancel": "Cancel",
         "bg_error_title": "Background",
-        "bg_error": "This image could not be read.",
+        "bg_error": "This file could not be read. For videos, MP4 (H.264) works best.",
         "grp_reactions": " Reactions ",
         "r_confetti": "Confetti",
         "r_fireworks": "Fireworks",
@@ -367,16 +371,17 @@ TEXTS = {
         "p_hedge_out": "Uit de heg komen",
         "grp_background": " Achtergrond ",
         "bg_none": "Geen",
-        "bg_add": "Afbeelding toevoegen…",
-        "bg_tip": "Vervangt alles achter je door deze afbeelding (gaat voor de blur). Klik met rechts op een afbeelding om hem te verwijderen.",
+        "bg_add": "Afbeelding of video toevoegen…",
+        "bg_tip": "Vervangt alles achter je door deze afbeelding of video (gaat voor de blur). Video's en GIF's spelen in een lus (max. 30 seconden) en staan stil als je bevriest. Klik met rechts op een achtergrond om hem te verwijderen.",
         "bg_remove": "Verwijderen",
-        "bg_dialog": "Kies een achtergrondafbeelding",
-        "bg_filter": "Afbeeldingen (*.png *.jpg *.jpeg *.bmp *.webp)",
+        "bg_dialog": "Kies een achtergrondafbeelding of -video",
+        "bg_filter": "Afbeeldingen en video's (*.png *.jpg *.jpeg *.bmp *.webp *.gif *.mp4 *.mov *.m4v *.avi *.wmv *.webm *.mkv)",
+        "bg_preparing": "Bewegende achtergrond voorbereiden…",
         "bg_replace_title": "Welke achtergrond vervangen?",
         "bg_replace_text": "Alle 5 plekken zijn in gebruik. Kies welke afbeelding je wilt vervangen:",
         "bg_cancel": "Annuleren",
         "bg_error_title": "Achtergrond",
-        "bg_error": "Deze afbeelding kon niet worden gelezen.",
+        "bg_error": "Dit bestand kon niet worden gelezen. Voor video's werkt MP4 (H.264) het best.",
         "grp_reactions": " Reacties ",
         "r_confetti": "Confetti",
         "r_fireworks": "Vuurwerk",
@@ -1878,6 +1883,147 @@ def write_image(path, image):
     return ok
 
 
+# Moving backgrounds (GIF / video): converted once when added, to at most 30 seconds of
+# 960×540 JPEG frames at up to 30 fps, stored next to the poster image as
+# background<slot>.frames (a plain zip). Playing one costs a JPEG decode per frame
+# (~2 ms) and roughly 2 MB of memory per second of video.
+BG_MOVING_SECONDS = 30
+BG_MOVING_FPS = 30
+BG_MOVING_SIZE = (960, 540)
+BG_VIDEO_EXTS = (".mp4", ".mov", ".m4v", ".avi", ".wmv", ".webm", ".mkv")
+BG_ANIMATED_EXTS = (".gif", ".webp", ".png", ".apng", ".avif")
+
+
+def bg_frames_path(slot):
+    return os.path.join(BG_DIR, f"background{slot}.frames")
+
+
+def _to_bgr(image):
+    if image is None:
+        return None
+    if image.ndim == 2:
+        return cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
+    if image.shape[2] == 4:                       # transparent GIF/WebP: on black
+        alpha = image[:, :, 3:4].astype(np.float32) / 255.0
+        return (image[:, :, :3].astype(np.float32) * alpha).astype(np.uint8)
+    return image
+
+
+def _read_animation(path):
+    """Frames and durations (seconds) of an animated GIF/WebP/PNG, or None."""
+    decode = getattr(cv2, "imdecodeanimation", None)
+    if decode is None:
+        return None
+    try:
+        ok, animation = decode(np.fromfile(path, np.uint8))
+    except Exception:
+        return None
+    if not ok or len(animation.frames) < 2:
+        return None
+    durations = [(d if d and d > 0 else 100) / 1000.0 for d in animation.durations]
+    return [_to_bgr(f) for f in animation.frames], durations
+
+
+def _open_video(path):
+    """VideoCapture that also copes with non-ASCII paths (copied to a temp file)."""
+    cap = cv2.VideoCapture(path)
+    if cap.isOpened():
+        return cap, None
+    cap.release()
+    temp = os.path.join(tempfile.gettempdir(), "cbcp-background" + os.path.splitext(path)[1].lower())
+    try:
+        shutil.copyfile(path, temp)
+    except OSError:
+        return None, None
+    cap = cv2.VideoCapture(temp)
+    if cap.isOpened():
+        return cap, temp
+    cap.release()
+    os.remove(temp)
+    return None, None
+
+
+def _encode_frame(frame):
+    """960×540 JPEG of one frame (kept compressed: 30 s of raw frames would be >1 GB)."""
+    width, height = BG_MOVING_SIZE
+    ok, data = cv2.imencode(".jpg", fit_frame(frame, width, height), [cv2.IMWRITE_JPEG_QUALITY, 85])
+    return data if ok else None
+
+
+def read_moving_background(path, progress=None):
+    """Decode a GIF or video into evenly timed 960×540 JPEG frames: (frames, fps), or None
+    when the file is not moving (or unreadable). `progress(fraction)` may return False to stop."""
+    ext = os.path.splitext(path)[1].lower()
+    if ext in BG_ANIMATED_EXTS:
+        animation = _read_animation(path)
+        if animation is None:
+            return None
+        images, durations = animation
+        fps = min(BG_MOVING_FPS, max(1.0, 1.0 / statistics.median(durations)))
+        starts = np.cumsum([0.0] + durations[:-1])
+        total = min(BG_MOVING_SECONDS, sum(durations))
+        frames = []
+        for k in range(max(1, int(total * fps))):
+            index = bisect.bisect_right(starts, k / fps) - 1
+            frames.append(_encode_frame(images[index]))
+        return frames, fps
+    if ext not in BG_VIDEO_EXTS:
+        return None
+    cap, temp = _open_video(path)
+    if cap is None:
+        return None
+    try:
+        source_fps = cap.get(cv2.CAP_PROP_FPS)
+        if not source_fps or not np.isfinite(source_fps) or not 1 <= source_fps <= 240:
+            source_fps = 30.0
+        fps = min(BG_MOVING_FPS, source_fps)
+        count = cap.get(cv2.CAP_PROP_FRAME_COUNT)
+        expected = min(BG_MOVING_SECONDS * source_fps, count if count and count > 0 else 1e9)
+        frames, n, next_time = [], 0, 0.0
+        while True:
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                break
+            t = n / source_fps
+            n += 1
+            if t >= BG_MOVING_SECONDS:
+                break
+            if t + 1e-6 >= next_time:            # drop frames above 30 fps
+                frames.append(_encode_frame(frame))
+                next_time += 1.0 / fps
+            if progress is not None and n % 10 == 0 and progress(min(1.0, n / expected)) is False:
+                return None
+    finally:
+        cap.release()
+        if temp:
+            try:
+                os.remove(temp)
+            except OSError:
+                pass
+    frames = [f for f in frames if f is not None]
+    return (frames, fps) if len(frames) >= 2 else None
+
+
+def save_moving_background(path, frames, fps):
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_STORED) as archive:
+        archive.writestr("meta.json", json.dumps({"fps": fps, "count": len(frames)}))
+        for i, data in enumerate(frames):
+            archive.writestr(f"{i:05d}.jpg", data.tobytes())
+
+
+def load_moving_background(path):
+    """(list of JPEG-encoded frames, fps), or None."""
+    try:
+        with zipfile.ZipFile(path) as archive:
+            meta = json.loads(archive.read("meta.json"))
+            names = sorted(n for n in archive.namelist() if n.endswith(".jpg"))
+            frames = [np.frombuffer(archive.read(n), np.uint8) for n in names]
+        fps = float(meta.get("fps", 25))
+        return (frames, fps) if len(frames) >= 2 and fps > 0 else None
+    except (OSError, ValueError, KeyError, zipfile.BadZipFile):
+        return None
+
+
 def replace_background(frame, mask, background):
     """Composite: person from the camera, everything else from the chosen image."""
     h, w = frame.shape[:2]
@@ -2161,7 +2307,10 @@ class CoffeeBreakCam(QWidget):
         self.hedge = HedgeEffect()
         self.camera_enabled = True
         self.bg_slot = 0                    # 0 = no background image, 1..5 = chosen image
-        self._bg_cache = (None, None)       # ((slot, size), image fitted to the output size)
+        self._bg_cache = (None, None)       # ((slot, size[, frame]), image fitted to the output size)
+        self._bg_moving = (None, None)      # (slot, (jpeg frames, fps) or None) of the chosen background
+        self._bg_clock = 0.0                # playback position of a moving background (s)
+        self._bg_tick = None
         self._size_timer = QTimer(self)
         self._size_timer.setSingleShot(True)
         self._size_timer.timeout.connect(self._save_panel_size)
@@ -2635,7 +2784,7 @@ class CoffeeBreakCam(QWidget):
         if mask is None:
             mask = self._person_mask(frame, frame_key)
         background = self._background_image(frame.shape[1], frame.shape[0])
-        setting = (("image", self.bg_slot) if background is not None else
+        setting = (("image", self._bg_cache[0]) if background is not None else
                    ("blur", self.blur_strength_slider.value(), self.blur_lens_cb.isChecked(),
                     self.blur_dim_slider.value(), self.blur_desat_slider.value()))
         cached_frame, cached_mask, cached_setting, cached = self._blur_cache
@@ -2652,9 +2801,34 @@ class CoffeeBreakCam(QWidget):
         return result
 
     # ---------------------------------------------------- background image --
+    def _moving_background(self):
+        """(jpeg frames, fps) when the chosen background moves, else None (loaded once)."""
+        slot, moving = self._bg_moving
+        if slot != self.bg_slot:
+            path = bg_frames_path(self.bg_slot)
+            moving = load_moving_background(path) if os.path.isfile(path) else None
+            self._bg_moving = (self.bg_slot, moving)
+            self._bg_clock, self._bg_tick = 0.0, None
+        return moving
+
     def _background_image(self, w, h):
         if self.bg_slot <= 0:
             return None
+        moving = self._moving_background()
+        if moving is not None:
+            frames, fps = moving
+            now = time.monotonic()
+            # The video stands still while you are frozen: a frozen you in front of a moving
+            # background would give the game away.
+            if self._bg_tick is not None and self.mode != "FROZEN":
+                self._bg_clock += min(0.5, max(0.0, now - self._bg_tick))
+            self._bg_tick = now
+            index = int(self._bg_clock * fps) % len(frames)
+            key = (self.bg_slot, (w, h), index)
+            if self._bg_cache[0] != key:
+                image = cv2.imdecode(frames[index], cv2.IMREAD_COLOR)
+                self._bg_cache = (key, fit_frame(image, w, h) if image is not None else None)
+            return self._bg_cache[1]
         key, image = self._bg_cache
         if key != (self.bg_slot, (w, h)):
             source = read_image(bg_path(self.bg_slot))
@@ -2669,7 +2843,12 @@ class CoffeeBreakCam(QWidget):
             image = read_image(bg_path(slot))
             btn.setVisible(image is not None)
             if image is not None:
-                thumb = fit_frame(image, 128, 72)
+                thumb = fit_frame(image, 128, 72).copy()
+                if os.path.isfile(bg_frames_path(slot)):
+                    # A small play symbol: this one moves.
+                    cv2.circle(thumb, (112, 56), 13, (40, 40, 40), -1, cv2.LINE_AA)
+                    cv2.fillPoly(thumb, [np.array([[107, 48], [107, 64], [120, 56]], np.int32)],
+                                 (255, 255, 255), cv2.LINE_AA)
                 rgb = np.ascontiguousarray(cv2.cvtColor(thumb, cv2.COLOR_BGR2RGB))
                 pix = QPixmap.fromImage(QImage(rgb.data, 128, 72, 3 * 128, QImage.Format.Format_RGB888).copy())
                 btn.setIcon(QIcon(pix))
@@ -2680,6 +2859,7 @@ class CoffeeBreakCam(QWidget):
     def select_background(self, slot):
         self.bg_slot = slot
         self._bg_cache = (None, None)
+        self._bg_moving = (None, None)
         self._blur_cache = (None, None, None, None)
         update_config(background_slot=slot)
         self.bg_buttons[slot].setChecked(True)
@@ -2689,7 +2869,15 @@ class CoffeeBreakCam(QWidget):
         path, _ = QFileDialog.getOpenFileName(self, self.t("bg_dialog"), "", self.t("bg_filter"))
         if not path:
             return
-        image = read_image(path)
+        moving = self._read_moving_with_progress(path)
+        if moving == "cancelled":
+            return
+        if moving is not None:
+            image = cv2.imdecode(moving[0][0], cv2.IMREAD_COLOR)
+        elif os.path.splitext(path)[1].lower() in BG_VIDEO_EXTS:
+            image = None
+        else:
+            image = read_image(path)
         if image is None:
             self.show_message(QMessageBox.Icon.Warning, "bg_error_title", self.t("bg_error"))
             return
@@ -2700,8 +2888,46 @@ class CoffeeBreakCam(QWidget):
         os.makedirs(BG_DIR, exist_ok=True)
         # Stored cropped to 16:9 at 1280×720: plenty for a video call, small in memory.
         write_image(bg_path(slot), fit_frame(image, 1280, 720))
+        frames_file = bg_frames_path(slot)
+        if moving is not None:
+            save_moving_background(frames_file, *moving)
+        elif os.path.isfile(frames_file):
+            os.remove(frames_file)               # a still image replaced a video
+        self._bg_moving = (None, None)
         self._refresh_bg_buttons()
         self.select_background(slot)
+
+    def _read_moving_with_progress(self, path):
+        """Convert a GIF/video, with a progress bar for videos. None = not moving."""
+        ext = os.path.splitext(path)[1].lower()
+        if ext not in BG_VIDEO_EXTS + BG_ANIMATED_EXTS:
+            return None
+        dialog = None
+        if ext in BG_VIDEO_EXTS:
+            dialog = QProgressDialog(self.t("bg_preparing"), self.t("bg_cancel"), 0, 100, self)
+            dialog.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
+            dialog.setWindowModality(Qt.WindowModality.WindowModal)
+            dialog.setMinimumDuration(300)
+            dialog.setValue(0)
+
+        def progress(fraction):
+            dialog.setValue(int(fraction * 100))
+            QApplication.processEvents()
+            return not dialog.wasCanceled()
+
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            moving = read_moving_background(path, progress if dialog is not None else None)
+        except Exception:
+            moving = None
+        finally:
+            QApplication.restoreOverrideCursor()
+            if dialog is not None:
+                cancelled = dialog.wasCanceled()
+                dialog.close()
+                if cancelled:
+                    return "cancelled"
+        return moving
 
     def _ask_replace_slot(self):
         box = QMessageBox(QMessageBox.Icon.Question, self.t("bg_replace_title"),
@@ -2720,10 +2946,12 @@ class CoffeeBreakCam(QWidget):
         return choices.get(box.clickedButton())
 
     def remove_background(self, slot):
-        try:
-            os.remove(bg_path(slot))
-        except OSError:
-            pass
+        for path in (bg_path(slot), bg_frames_path(slot)):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+        self._bg_moving = (None, None)
         if self.bg_slot == slot:
             self.select_background(0)
         self._refresh_bg_buttons()
@@ -4046,6 +4274,12 @@ class PerformanceDialog(QDialog):
         seg = owner.segmenter
         lines.append(f"Camera: {owner.current_cam_name or '—'}  |  {owner.cam_width}×{owner.cam_height}")
         lines.append(f"Mode: {owner.mode}  |  Blur: {'on' if owner.background_wanted() else 'off'}")
+        moving = owner._bg_moving[1] if owner.bg_slot > 0 and owner._bg_moving[0] == owner.bg_slot else None
+        if moving is not None:
+            frames, fps = moving
+            size = sum(len(f) for f in frames) / 2**20
+            lines.append(f"Background video: {len(frames)} frames @ {fps:.0f} fps "
+                         f"({len(frames) / fps:.1f} s), {size:.1f} MB in memory")
         camera_diag = owner.reader.diagnostics() if owner.reader else None
         if camera_diag:
             lines.append(f"Camera backend (active): {camera_diag['backend'] or 'connecting'}"
